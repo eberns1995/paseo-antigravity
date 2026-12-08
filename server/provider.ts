@@ -29,6 +29,7 @@ import {
 } from "./settings-store";
 import { createMcpProxy, MetaToolCollision, paseoUpstream, type McpProxy } from "./mcp-proxy";
 import { ambiguousServer } from "./mcp-tools";
+import type { ToolGrants } from "./tool-policy";
 
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
 interface RequestState {
@@ -48,6 +49,12 @@ interface ProxyStart {
   upstreamOwnsNames?: boolean;
 }
 type SessionOpen = Extract<ProviderInput, { type: "session.open" }>;
+/** The SDK's ACP adapter refuses a tool policy; the transport enforces it, so the SDK never sees it. */
+const withoutToolPolicy = <T extends ProviderInput>(input: T): T => {
+  if (input.type !== "session.open" || !input.config.toolPolicy) return input;
+  const { toolPolicy: _policy, ...config } = input.config;
+  return { ...input, config };
+};
 
 export const DEFAULT_PROVIDER_ID = "better-paseo-antigravity";
 export const CUSTOM_PROVIDER_ID = "better-paseo-antigravity-custom";
@@ -496,9 +503,11 @@ export function provider(
         }
         if (!recovery.event(e, wireStopReason)) emit(e);
       });
+      // Exact MCP preapproval is answered by the transport, below the SDK's ACP adapter.
+      const offersToolPolicy = request.capabilities.includes("permission.tool_policy");
       const connection = {
         version: core.version,
-        capabilities: core.capabilities,
+        capabilities: offersToolPolicy ? [...core.capabilities, "permission.tool_policy" as const] : core.capabilities,
         onEvent(l: (e: ProviderEvent) => void) {
           listeners.add(l);
           return () => {
@@ -531,8 +540,17 @@ export function provider(
               return connection.send(input, automatic);
             });
           }
+          // The SDK's ACP adapter cannot take a tool policy; the transport enforces it instead.
+          let toolGrants: ToolGrants | undefined;
+          if (input.type === "session.open" && input.config.toolPolicy) {
+            if (!offersToolPolicy)
+              return Promise.reject(new Error("Provider does not support permission.tool_policy"));
+            toolGrants = input.config.toolPolicy.preapproved.map((grant) => ({ ...grant }));
+          }
           if (requestId !== undefined && requests.has(requestId))
             return Promise.reject(new Error("Request ID is already in use."));
+          // Stop takes effect on preapproval now, not when the SDK gets to write its cancel.
+          if (input.type === "session.interrupt") transports.get(input.sessionId)?.holdPreapproval?.();
           if (!automatic) recovery.userInput(input);
           const reservation: RequestState = {
             sessionId: "sessionId" in input ? input.sessionId : undefined,
@@ -572,6 +590,7 @@ export function provider(
                   env: input.config.env,
                   sessionId: input.sessionId,
                   mcpServerNames: Object.keys(input.config.mcpServers),
+                  ...(toolGrants ? { toolGrants } : {}),
                 }
               : {
                   // sessions.cwd is an ACP query filter, not a launch directory.
@@ -583,7 +602,7 @@ export function provider(
             // Only an open that needs a proxy waits; every other request, and every request
             // while the setting is off, keeps its original synchronous dispatch.
             if (target) {
-              const open = input as SessionOpen;
+              const open = withoutToolPolicy(input as SessionOpen);
               let admitted!: () => void;
               const waiting = new Promise<void>(resolve => { admitted = resolve; });
               opening.set(open.sessionId, waiting);
@@ -624,7 +643,7 @@ export function provider(
                 throw error;
               });
             }
-            return scope.run({ ...context, request: reservation }, () => core.send(input)).catch(error => {
+            return scope.run({ ...context, request: reservation }, () => core.send(withoutToolPolicy(input))).catch(error => {
               if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
               rollbackStop();
               throw error;
