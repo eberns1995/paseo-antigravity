@@ -53,9 +53,29 @@ export function resolveWireTool(
   return { server, tool: wireName.slice(`mcp_${server}_`.length) };
 }
 
+/** agy 1.5.26 and later ask for every MCP call under this one name, with the target in its input. */
+export const CALL_MCP_TOOL = "call_mcp_tool";
+
+/**
+ * The (server, tool) a `call_mcp_tool` input names: `{ ServerName, ToolName, Arguments }`. The
+ * server must be one of the session's own servers exactly as Paseo configured it.
+ */
+export function explicitTool(
+  input: unknown,
+  servers: readonly string[],
+): { server: string; tool: string } | undefined {
+  const raw = record(input);
+  const server = raw?.ServerName, tool = raw?.ToolName;
+  if (typeof server !== "string" || typeof tool !== "string" || !tool) return undefined;
+  return servers.includes(server) ? { server, tool } : undefined;
+}
+
 /**
  * Whether agy's approval request is for a tool Paseo preapproved, and the one-time allow option
  * that answers it. Pure: same frame and grants, same answer.
+ *
+ * agy names the tool either as `mcp_<server>_<tool>` (older CLIs) or as `call_mcp_tool` with
+ * `ServerName` and `ToolName` in its input (1.5.26 and later).
  *
  * Only an exact (server, tool) grant matches. The answer is always `allow_once`, never a lasting
  * option, so a grant never extends past this one call. Anything else, including a request with
@@ -81,10 +101,12 @@ export function preapproval(
   const params = record(message.params);
   const call = record(params?.toolCall);
   if (typeof call?.name !== "string") return undefined;
-  const target = resolveWireTool(call.name, servers);
-  if (!target) return undefined;
   const sent = record(record(record(wire)?.params)?.toolCall);
   if (typeof sent?.name !== "string") return undefined;
+  const target = call.name === CALL_MCP_TOOL
+    ? (sent.name === CALL_MCP_TOOL ? explicitTool(call.rawInput, servers) : undefined)
+    : resolveWireTool(call.name, servers);
+  if (!target) return undefined;
   if (sent.name !== call.name) {
     // The name agy sent must itself be the proxy's tool_call and no other server's tool.
     const meta = resolveWireTool(sent.name, servers);

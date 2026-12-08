@@ -77,6 +77,31 @@ test("a proxied call is not approved when another server could own its tool_call
   assert.equal(preapproval(frame, grants, ["paseo"], "proxy", wire)?.tool, "list_agents");
 });
 
+test("agy 1.5.26 call_mcp_tool requests are matched by their ServerName and ToolName", () => {
+  const explicit = (input: unknown, name = "call_mcp_tool") => ({
+    jsonrpc: "2.0", id: 5, method: "session/request_permission",
+    params: { sessionId: "native", options: [DENY, ALWAYS, ONCE],
+      toolCall: { toolCallId: "c", name, title: "MCP Tool x", kind: "execute", rawInput: input } },
+  }) as AcpStreamMessage;
+  const call = (ServerName: unknown, ToolName: unknown) => explicit({ ServerName, ToolName, Arguments: { id: "PAT-1" } });
+  assert.deepEqual(preapproval(call("linear", "get_issue"), grants, servers),
+    { id: 5, optionId: "yes", server: "linear", tool: "get_issue" });
+  for (const [server, tool] of [["linear", "delete_issue"], ["linear", "get_issue "], ["Linear", "get_issue"],
+    ["github", "get_issue"], ["paseo", "get_issue"], ["linear", ""], [undefined, "get_issue"], ["linear", 7]])
+    assert.equal(preapproval(call(server, tool), grants, servers), undefined, `${String(server)}.${String(tool)}`);
+  // A server agy names differently than Paseo configured it asks.
+  assert.equal(preapproval(call("team_ops", "list"), [{ kind: "mcp", server: "team.ops", tool: "list" }], ["team.ops"]), undefined);
+  assert.equal(preapproval(call("team.ops", "list"), [{ kind: "mcp", server: "team.ops", tool: "list" }], ["team.ops"])?.server, "team.ops");
+  // A server the session was not opened with, and an unreadable input, ask.
+  assert.equal(preapproval(call("linear", "get_issue"), grants, ["paseo"]), undefined);
+  for (const input of [undefined, null, "linear.get_issue", [], {}])
+    assert.equal(preapproval(explicit(input), grants, servers), undefined, JSON.stringify(input));
+  // With the proxy on, its meta-tools are never answered, even if granted.
+  const meta: ToolGrants = [{ kind: "mcp", server: "paseo", tool: "tool_call" }];
+  assert.equal(preapproval(call("paseo", "tool_call"), meta, servers, "proxy"), undefined);
+  assert.equal(preapproval(call("paseo", "tool_call"), meta, servers)?.tool, "tool_call");
+});
+
 test("without a one-time allow option, or without grants, Paseo is asked", () => {
   assert.equal(preapproval(ask("mcp_linear_get_issue", [DENY, ALWAYS]), grants, servers), undefined);
   assert.equal(preapproval(ask("mcp_linear_get_issue", []), grants, servers), undefined);
@@ -136,8 +161,10 @@ send({id:'ask',method:'session/request_permission',params:{sessionId:'native',to
   name,title:name,status:'pending',rawInput:{}},options:[{optionId:'yes',name:'Allow',kind:'allow_once'}]}});}
 if(m.method==='session/prompt'){prompt=m.id;let name=m.params.prompt[0].text;
 if(name.startsWith('stop:')){stop=name.slice(5);return;}
+const explicit=name.startsWith('call:'),[server,tool]=name.slice(5).split('.');
 send({id:'ask',method:'session/request_permission',params:{sessionId:'native',toolCall:{toolCallId:name,
-  name,title:name,status:'pending',rawInput:{}},options:[{optionId:'no',name:'Deny',kind:'reject_once'},
+  ...(explicit?{name:'call_mcp_tool',title:'MCP Tool '+tool,kind:'execute',rawInput:{ServerName:server,ToolName:tool,Arguments:{}}}
+    :{name,title:name,rawInput:{}}),status:'pending'},options:[{optionId:'no',name:'Deny',kind:'reject_once'},
   {optionId:'always',name:'Always',kind:'allow_always'},{optionId:'yes',name:'Allow',kind:'allow_once'}]}});}
 if(m.id==='ask'&&!m.method){
 send({method:'session/update',params:{sessionId:'native',update:{sessionUpdate:'agent_message_chunk',
@@ -206,6 +233,18 @@ test("an Antigravity session answers a preapproved tool itself and asks Paseo fo
         response: { behavior: "deny", selectedActionId: "no" } });
       await wait((e) => e.type === "session.turn" && e.state === "completed", from);
       assert.equal(reply(from)?.text, 'reply:{"outcome":{"outcome":"selected","optionId":"no"}}');
+
+      // agy 1.5.26 form: the same tools named by ServerName and ToolName.
+      from = await prompt("call:linear.get_issue");
+      await wait((e) => e.type === "session.turn" && e.state === "completed", from);
+      assert.ok(!rows.slice(from).some((e) => e.type === "session.permission"));
+      assert.equal(reply(from)?.text, 'reply:{"outcome":{"outcome":"selected","optionId":"yes"}}');
+      from = await prompt("call:linear.delete_issue");
+      const explicitAsk = await wait((e) => e.type === "session.permission", from);
+      assert.ok(explicitAsk.type === "session.permission");
+      await c.send({ type: "session.permission", sessionId: "s", permissionId: explicitAsk.request.id,
+        response: { behavior: "deny", selectedActionId: "no" } });
+      await wait((e) => e.type === "session.turn" && e.state === "completed", from);
 
       // A preapproved tool asked for after Stop is not allowed.
       from = await prompt("stop:mcp_linear_get_issue");
