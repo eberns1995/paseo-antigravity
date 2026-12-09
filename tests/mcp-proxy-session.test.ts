@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import * as acpSdk from "@getpaseo/plugin/server/acp";
 import { provider } from "../server/provider.ts";
+import { approvalCall } from "../scripts/live-mcp-proxy-approval.ts";
 import type { createMcpProxy } from "../server/mcp-proxy.ts";
 import type { McpProxySettingsStore } from "../server/settings-store.ts";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -265,9 +266,11 @@ for (const behavior of ["allow", "deny"] as const)
     } finally { await h.close(); }
   });
 
+// Exercise the wrapped proxy form through the real SDK, including the live check's reader.
+for (const proxy of [false, true])
 for (const behavior of ["allow", "deny"] as const)
-  test(`a wrapped native MCP ${behavior} preserves the actual arguments through completion and replay`, { timeout: 15000 }, async () => {
-    const h = await setup({ store: { enabled: false }, scenario: "wrapped-mcp" });
+  test(`a wrapped native MCP ${behavior} preserves the actual arguments through completion and replay (proxy ${proxy})`, { timeout: 15000 }, async () => {
+    const h = await setup({ store: { enabled: proxy }, scenario: proxy ? "wrapped-proxy" : "wrapped-mcp" });
     try {
       await h.c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip", config: h.config() });
       const opened = await h.wait((e) => e.type === "session.opened");
@@ -282,6 +285,10 @@ for (const behavior of ["allow", "deny"] as const)
       // The ACP wire input stays native; modern approval cards use the presented detail.
       assert.deepEqual(permission.request.input,
         { ServerName: "paseo", ToolName: "kill_agent", Arguments: { agentId: "a" } });
+      assert.deepEqual(approvalCall(permission.request),
+        { name: "mcp_paseo_kill_agent", input: { agentId: "a" } });
+      assert.deepEqual(permission.request.actions?.map(action => action.id),
+        proxy ? ["allow", "deny"] : ["always", "allow", "deny"]);
       const detail = (permission.request as { detail?: unknown }).detail;
       if (hasMcpIdentity || detail) assert.deepEqual(detail, { type: "unknown", input: { agentId: "a" }, output: null });
       await h.c.send({ type: "session.permission", sessionId: "s", permissionId: permission.request.id,

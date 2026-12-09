@@ -1,5 +1,14 @@
 # Better Paseo Antigravity validation
 
+## PR #17: wrapped lazy-proxy approvals and live-check compatibility (unreleased)
+
+- Integrated contributor head `618e1a61` with main `a9a7dae`. `MetaToolCalls` now recognizes native `call_mcp_tool` wrappers for the proxy's `paseo.tool_call`, restores the actual target and exact forwarded arguments, and removes lasting approval options. Proxy-off live approvals and other servers retain the existing boundary.
+- Maintainer follow-up fixes the live script's newer-SDK compatibility gap: a pure approval reader handles legacy wire names, original wrappers, presented names, structured MCP identity, and detail-only arguments. Conflicting identities and malformed arguments fail closed; the script retains its exact target, argument and once-only checks. This reader is only used by the opt-in live-check script, not the plugin's permission policy.
+- The 27 helper regressions first produced 7 passes / 20 failures against the original reader, then all passed after the fix. Real-SDK/mock-ACP integrations now cover wrapped proxy on/off, allow/deny, exact upstream execution and arguments, removal of lasting options, unnamed completion frames, history replay, and the same approval reader used by the live script.
+- macOS final full suites: SDK `0.17.3`: 751 passed / 10 Windows-only skipped; SDK `0.20.3`: 776 passed / 10 skipped; isolated SDK `0.18.2`: 776 passed / 10 skipped. All final runs had zero failures and zero cancellations. Server/client typechecking and diff checks passed.
+- A first current-SDK run reached an existing competing cancellation-timeout assertion in unchanged `stall-recovery.test.ts:334`; targeted and full reruns passed. The earlier unchanged MCP-list timeout-count flake also passed on rerun. No recovery or proxy-forwarding implementation was changed to mask either timing-sensitive test.
+- No real agy/model prompt, host UI check, plugin reload, or deployment was performed for this verification. The earlier `0.10.1` scope limits below describe that release, not this added wrapper/proxy integration coverage.
+
 ## 0.10.1 release: MCP tool identity and wrapped-call presentation
 
 - Follow upstream Paseo [#12492](https://github.com/getpaseo/paseo/pull/12492): preserve SDK-provided MCP identity; otherwise identify configured servers from `mcp__server__tool`, `mcp_server_tool`, or `server.tool` only when unambiguous. Retain the existing `paseo` history fallback. Native `call_mcp_tool` wrappers present `ServerName`, `ToolName`, and actual `Arguments` as a tool rather than a shell card, without changing the source input or tool execution.

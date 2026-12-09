@@ -32,6 +32,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { provider } from "../server/provider";
+import { approvalCall } from "./live-mcp-proxy-approval";
 import { createMcpProxy, paseoUpstream } from "../server/mcp-proxy";
 import { expose, TOOL_CALL, TOOL_SEARCH, type Exposure, type McpTool } from "../server/mcp-tools";
 import type {
@@ -148,6 +149,18 @@ const cwd = await mkdtemp(join(tmpdir(), "agy-live-mcp-proxy-"));
 const env = Object.fromEntries(Object.entries(process.env).filter((v): v is [string, string] =>
   v[1] !== undefined && v[0] !== "PASEO_MCP_AUTHORIZATION"));
 
+/** A timeline row as `server.tool:status:input`, whichever form agy used. */
+function timelineRow(item: { name: string; status: string; detail?: unknown }) {
+  const detail = item.detail as { input?: unknown } | undefined;
+  const input = detail && "input" in detail ? detail.input : null;
+  const record = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : undefined;
+  if (item.name === "call_mcp_tool" && typeof record?.ServerName === "string" && typeof record.ToolName === "string") {
+    const { toolSummary: _summary, ...args } = (record.Arguments ?? {}) as Record<string, unknown>;
+    return `${record.ServerName}.${record.ToolName}:${item.status}:${JSON.stringify(args)}`;
+  }
+  return `${item.name}:${item.status}:${JSON.stringify(input)}`;
+}
+
 async function run(enabled: boolean) {
   const events: ProviderEvent[] = [];
   const watchers = new Set<() => void>();
@@ -203,12 +216,14 @@ async function run(enabled: boolean) {
           actions: (e.request.actions ?? []).map((action) => `${action.id}:${action.behavior}`) });
         // Approve only what this check asked for: each tool once, with the expected
         // arguments (agy's toolSummary aside). A model that strays is denied.
-        const { toolSummary: _summary, ...input } = e.request.input ?? {};
-        const asked = targets.get(e.request.name);
-        const wanted = e.request.name === `mcp_paseo_${TOOL_SEARCH}` ||
-          (asked === 0 && JSON.stringify(input) === expectedArgs);
-        if (asked !== undefined) targets.set(e.request.name, asked + 1);
-        if (!wanted) problems.push(`unexpected approval request: ${e.request.name} ${JSON.stringify(input)}`);
+        const normalized = approvalCall(e.request);
+        const requested = normalized?.name ?? e.request.name;
+        const { toolSummary: _summary, ...input } = normalized?.input ?? {};
+        const asked = targets.get(requested);
+        const wanted = normalized !== undefined && (requested === `mcp_paseo_${TOOL_SEARCH}` ||
+          (asked === 0 && JSON.stringify(input) === expectedArgs));
+        if (asked !== undefined) targets.set(requested, asked + 1);
+        if (!wanted) problems.push(`unexpected approval request: ${requested} ${JSON.stringify(input)}`);
         const allow = wanted ? (e.request.actions ?? []).find((action) => action.behavior === "allow") : undefined;
         void c!.send({ type: "session.permission", sessionId: e.sessionId, permissionId: e.request.id,
           response: allow ? { behavior: "allow", selectedActionId: allow.id } : { behavior: "deny" } });
@@ -244,8 +259,7 @@ async function run(enabled: boolean) {
       e.type === "session.turn" && e.state !== "started", from, 300000);
     const items = events.slice(from).flatMap((e) => e.type === "timeline.item" ? [e.item] : []);
     const calls = new Map<string, string>();
-    for (const item of items) if (item.type === "tool_call") calls.set(item.callId, `${item.name}:${item.status}:${JSON.stringify(
-      item.detail && "input" in item.detail ? item.detail.input : null)}`);
+    for (const item of items) if (item.type === "tool_call") calls.set(item.callId, timelineRow(item));
     const texts = items.flatMap((item) => item.type === "assistant_message" ? [item.text] : []);
     const upstreamCalls = upstreamSeen.filter((r) => r.method === "tools/call").map((r) => r.tool);
     if (!upstreamFlag) {
@@ -300,8 +314,7 @@ async function run(enabled: boolean) {
         const replayed = new Map<string, string>();
         for (const e of events.slice(loadFrom))
           if (e.type === "timeline.item" && e.sessionId === sessionId && e.item.type === "tool_call")
-            replayed.set(e.item.callId, `${e.item.name}:${e.item.status}:${JSON.stringify(
-              e.item.detail && "input" in e.item.detail ? e.item.detail.input : null)}`);
+            replayed.set(e.item.callId, timelineRow(e.item));
         // Both loads replay the same rows, so the rows cannot tell which one had a proxy.
         const proxied = proxiesStarted > startedBefore;
         if (proxied !== again)

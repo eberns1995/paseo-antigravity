@@ -8,10 +8,14 @@ const record = (entry) => appendFileSync(process.env.WIRE_FILE,
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 const update = (u) => send({ method: "session/update", params: { sessionId: "native", update: u } });
 const META = "mcp_paseo_tool_call";
-const wrapped = process.env.SCENARIO === "wrapped-mcp";
+const wrappedProxy = process.env.SCENARIO === "wrapped-proxy";
+const wrapped = process.env.SCENARIO === "wrapped-mcp" || wrappedProxy;
 const call = wrapped ? {
   toolCallId: "call-1", name: "call_mcp_tool", title: "Run call_mcp_tool", kind: "execute",
-  rawInput: { ServerName: "paseo", ToolName: "kill_agent", Arguments: { agentId: "a" } },
+  rawInput: { ServerName: "paseo", ToolName: wrappedProxy ? "tool_call" : "kill_agent",
+    Arguments: wrappedProxy
+      ? { name: "kill_agent", arguments: { agentId: "a", toolSummary: "inner" }, toolSummary: "Stop agent" }
+      : { agentId: "a" } },
 } : {
   toolCallId: "call-1", name: META, title: `Run ${META}`, kind: "other",
   // agy adds its own toolSummary beside the arguments; a model may also put one inside.

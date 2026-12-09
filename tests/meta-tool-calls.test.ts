@@ -164,3 +164,76 @@ test("the decision is told whether the frame is an approval, and only for a prox
   assert.equal(calls.map(direct, historyOnly), direct);
   assert.deepEqual(seen, []);
 });
+
+// agy 1.5.26 and later: every MCP call is `call_mcp_tool` with { ServerName, ToolName, Arguments }.
+const explicitCall = (target: unknown, args: unknown = { agentId: "a" }, server = "paseo", tool = "tool_call") => {
+  const input = { ServerName: server, ToolName: tool,
+    Arguments: { name: target, arguments: args, toolSummary: "Stop agent" } };
+  return { name: "call_mcp_tool", title: `MCP Tool ${tool}`, kind: "execute", status: "pending", rawInput: input, args: input };
+};
+
+test("agy 1.5.26: a proxied approval shows the real Paseo tool and loses lasting options", () => {
+  const frame = permission(explicitCall("archive_workspace", { workspaceId: "w" }), [
+    { optionId: "always", name: "Always allow", kind: "allow_always" },
+    { optionId: "allow", name: "Allow", kind: "allow_once" },
+    { optionId: "deny", name: "Deny", kind: "reject_once" },
+    { optionId: "never", name: "Never", kind: "reject_always" },
+  ]);
+  const got = new Active().restore(frame) as { id: string; params: Record<string, unknown> };
+  const call = body(got as AcpStreamMessage, "toolCall");
+  assert.equal(got.id, "1");
+  assert.equal(call.name, "call_mcp_tool");
+  assert.equal(call.title, "MCP Tool archive_workspace");
+  // Exactly what the proxy forwards, in the shape of a direct call of that tool.
+  assert.deepEqual(call.rawInput, { ServerName: "paseo", ToolName: "archive_workspace", Arguments: { workspaceId: "w" } });
+  assert.deepEqual(call.args, call.rawInput);
+  assert.deepEqual(got.params.options, [
+    { optionId: "allow", name: "Allow", kind: "allow_once" },
+    { optionId: "deny", name: "Deny", kind: "reject_once" },
+  ]);
+});
+
+test("agy 1.5.26: an unreadable proxied call stays tool_call and still loses lasting options", () => {
+  const calls = new Active();
+  for (const [index, target] of [undefined, 7, "", "bad name", "tool_call", "tool_search"].entries()) {
+    const frame = permission({ ...explicitCall(target), toolCallId: `bad-${index}` },
+      [{ optionId: "a", kind: "allow_always" }, { optionId: "o", kind: "allow_once" }]);
+    const got = calls.restore(frame) as { params: Record<string, unknown> };
+    const call = body(got as AcpStreamMessage, "toolCall");
+    assert.equal((call.rawInput as Record<string, unknown>).ToolName, "tool_call", String(target));
+    assert.equal(call.title, "MCP Tool tool_call");
+    assert.deepEqual(got.params.options, [{ optionId: "o", kind: "allow_once" }]);
+  }
+  const missing = { ...explicitCall("x"), rawInput: { ServerName: "paseo", ToolName: "tool_call" }, toolCallId: "m" };
+  assert.equal((body(calls.restore(permission(missing, [])) as AcpStreamMessage, "toolCall").rawInput as Record<string, unknown>).ToolName, "tool_call");
+});
+
+test("agy 1.5.26: later rows keep the remembered target in the same form", () => {
+  const calls = new Active();
+  calls.restore(update(explicitCall("kill_agent")));
+  const later = body(calls.restore(update({ sessionUpdate: "tool_call_update", name: "call_mcp_tool",
+    title: "MCP Tool tool_call", status: "completed", rawOutput: "ok" })));
+  assert.equal(later.name, "call_mcp_tool");
+  assert.equal(later.title, "MCP Tool kill_agent");
+  assert.equal(later.rawInput, undefined);
+  const unnamed = body(calls.restore(update({ sessionUpdate: "tool_call_update", status: "completed" })));
+  assert.equal(unnamed.name, undefined);
+  assert.equal(unnamed.status, "completed");
+  // The old wire form of another call is unaffected.
+  assert.equal(body(calls.restore(update({ ...wire("list_agents"), toolCallId: "old" }))).name, "mcp_paseo_list_agents");
+});
+
+test("agy 1.5.26: direct Paseo tools, other servers and sessions without the proxy pass through", () => {
+  const calls = new Active();
+  const frames = [
+    update(explicitCall("kill_agent", {}, "paseo", "kill_agent")),
+    update(explicitCall("kill_agent", {}, "paseo", "tool_search")),
+    update(explicitCall("kill_agent", {}, "other", "tool_call")),
+    update(explicitCall("kill_agent", {}, "paseo_tool", "call")),
+    permission(explicitCall("kill_agent", {}, "linear", "get_issue"), [{ optionId: "a", kind: "allow_always" }]),
+  ] as AcpStreamMessage[];
+  for (const frame of frames) assert.equal(calls.restore(frame), frame);
+  const plain = new MetaToolCalls();
+  const approval = permission(explicitCall("kill_agent"), [{ optionId: "a", kind: "allow_always" }]);
+  assert.equal(plain.map(approval, () => false), approval);
+});
